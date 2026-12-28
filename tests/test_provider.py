@@ -7,7 +7,7 @@ a mistake there silently returns the wrong outcome labels rather than failing.
 from __future__ import annotations
 
 import pytest
-from qiskit import QuantumCircuit, transpile
+from qiskit import ClassicalRegister, QuantumCircuit, QuantumRegister, transpile
 
 from qiskit_zksf import ENGINES, JobRejected, ZKSFProvider
 
@@ -106,11 +106,12 @@ def test_qubit_limits_match_the_service(provider):
     p, _ = provider()
     expected = {
         "zksf_auto": 128,
-        "zksf_exact_cpu": 30,        # MAX_STATEVECTOR_QUBITS
+        "zksf_exact_cpu": 29,        # MAX_STATEVECTOR_QUBITS
         "zksf_exact_gpu": 32,        # H100 tier ceiling, not the 30-qubit tier
+        "zksf_exact_tpu": 29,        # one chip's memory, single precision
         "zksf_mps": 128,             # MPS_MAX_QUBITS
-        "zksf_mps_aer": 128,
-        "zksf_noisy": 30,            # density matrix, same statevector bound
+        "zksf_mps_aer": 63,          # Aer's own ceiling for this method
+        "zksf_noisy": 29,            # same statevector bound
         "zksf_rigetti": 108,         # Cepheus-1-108Q
         "zksf_ionq": 36,             # Forte Enterprise 1
         "zksf_iqm_garnet": 20,       # braket_qpu.DEVICES max_qubits
@@ -119,6 +120,34 @@ def test_qubit_limits_match_the_service(provider):
     }
     for name, limit in expected.items():
         assert p.backend(name).num_qubits == limit, f"{name} limit drifted"
+
+
+def test_the_tpu_is_a_backend_and_is_named_not_chosen(provider):
+    p, stub = provider()
+    p.backend("zksf_exact_tpu").run(ghz(3), shots=10)
+    p.backend("zksf_auto").run(ghz(3), shots=10)
+    assert [s["engine"] for s in stub.submitted] == ["exact.tpu", None]
+    assert "zksf_exact_tpu" not in {b.name for b in p.backends(hardware=True)}
+
+
+def test_the_tpu_backend_refuses_a_reset_before_it_is_sent(provider):
+    """It samples the state once, at the end. The service refuses a reset, and
+    the transpiler can say so first."""
+    p, _ = provider()
+    qc = QuantumCircuit(1, 1)
+    qc.h(0)
+    qc.reset(0)
+    qc.measure(0, 0)
+    with pytest.raises(Exception, match="reset"):
+        transpile(qc, p.backend("zksf_exact_tpu"))
+    assert "reset" in transpile(qc, p.backend("zksf_exact_cpu")).count_ops()
+
+
+def test_transpiling_does_not_widen_a_circuit(provider):
+    """A statevector doubles with every qubit, and so does its cost."""
+    p, _ = provider()
+    for name in ("zksf_exact_cpu", "zksf_exact_gpu", "zksf_exact_tpu"):
+        assert transpile(ghz(3), p.backend(name)).num_qubits == 3
 
 
 def test_stabilizer_backend_advertises_no_non_clifford_gate(provider):
@@ -207,6 +236,27 @@ def test_wider_registers_keep_their_leading_zeros(provider):
     assert p.backend("zksf_exact_cpu").run(qc).result().get_counts() == {
         "00011": 7, "00000": 3
     }
+
+
+@pytest.mark.parametrize("sizes", [(1, 1), (2, 1), (1, 2), (3, 2), (1, 2, 2)])
+@pytest.mark.parametrize("space", [" ", ""])
+def test_registers_are_written_as_qiskit_writes_them(provider, sizes, space):
+    """Some engines put a space between registers and some do not. Reading the
+    first kind used to fail after the run had been paid for, and the second came
+    back without the spaces a local simulator gives."""
+    from qiskit.providers.basic_provider import BasicSimulator
+
+    qc = QuantumCircuit(QuantumRegister(sum(sizes)),
+                        *(ClassicalRegister(n, f"r{i}") for i, n in enumerate(sizes)))
+    qc.x(0)
+    qc.x(sum(sizes) - 1)
+    qc.measure(range(sum(sizes)), range(sum(sizes)))
+    local = BasicSimulator().run(qc, shots=10).result().get_counts()
+    (outcome,) = local
+    payload = {"id": "j", "status": "done", "engine": "exact.tpu",
+               "result": {"counts": {outcome.replace(" ", space): 10}, "error_info": {}}}
+    p, _ = provider(payload)
+    assert p.backend("zksf_exact_tpu").run(qc).result().get_counts() == local
 
 
 def test_error_info_is_reachable(provider):

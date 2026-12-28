@@ -12,7 +12,7 @@ from qiskit import QuantumCircuit
 from qiskit.circuit import Parameter
 from qiskit.quantum_info import SparsePauliOp
 
-from qiskit_zksf import ENGINES, TooManyJobs, ZKSFEstimator, ZKSFSampler
+from qiskit_zksf import ENGINES, JobRejected, TooManyJobs, ZKSFEstimator, ZKSFSampler
 from qiskit_zksf.backend import ZKSFBackend
 
 
@@ -58,6 +58,63 @@ def test_sampler_returns_counts_under_the_register_name():
     assert counts == {"000": 512, "111": 512}
 
 
+REFUSED = {"status": "rejected", "reason": "exact.tpu samples the final state once"}
+FAILED = {"status": "error", "error": "the machine could not be created"}
+
+
+@pytest.mark.parametrize("payload,kind", [(REFUSED, JobRejected), (FAILED, RuntimeError)])
+def test_a_job_without_an_answer_says_why(payload, kind):
+    """The Sampler used to say "At least one sample is required", and the Estimator
+    answered nan with an uncertainty of 0."""
+    why = payload.get("reason") or payload["error"]
+    b, _ = backend_with(payload, name="zksf_exact_tpu")
+    with pytest.raises(kind, match=why):
+        ZKSFSampler(b).run([ghz(3)])
+    b, _ = backend_with(payload, name="zksf_pauli")
+    with pytest.raises(kind, match=why):
+        ZKSFEstimator(b).run([(QuantumCircuit(2), SparsePauliOp("ZZ"))])
+
+
+def test_the_jobs_that_did_finish_are_named():
+    """Each was billed, and its answer is still there to be read."""
+    b, stub = backend_with()
+    whole = stub.job
+    stub.job = lambda jid: dict(REFUSED, id=jid) if jid == "j3" else whole(jid)
+    theta = Parameter("t")
+    qc = QuantumCircuit(3, 3)
+    qc.rx(theta, 0)
+    qc.measure(range(3), range(3))
+    with pytest.raises(JobRejected, match=r"final state once \(already finished in this run: j1, j2\)"):
+        ZKSFSampler(b).run([(qc, np.linspace(0, 1, 5).reshape(5, 1))])
+    assert len(stub.submitted) == 3, "the last two were never sent"
+
+
+def test_a_dropped_read_does_not_lose_the_job(monkeypatch):
+    """A TPU job is waited on for minutes. It runs and is billed whether or not one
+    read of its status fails."""
+    import httpx
+    import qsim_sdk
+
+    monkeypatch.setattr("time.sleep", lambda s: None)
+    done = {"id": "j1", "status": "done", "engine": "exact.tpu", "result": {"counts": {"111": 10}}}
+    answers = [{"id": "j1", "status": "running"}, httpx.ConnectError("reset"),
+               httpx.RemoteProtocolError("Server disconnected"), 502, done]
+
+    def respond(request):
+        if request.method == "POST":
+            return httpx.Response(200, json={"id": "j1", "status": "queued"})
+        answer = answers.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return httpx.Response(answer) if isinstance(answer, int) else httpx.Response(200, json=answer)
+
+    client = qsim_sdk.Client(token="x")
+    client._http = httpx.Client(base_url="https://service.test", transport=httpx.MockTransport(respond))
+    b = ZKSFBackend(next(s for s in ENGINES if s.engine == "exact.tpu"), client)
+    assert ZKSFSampler(b).run([ghz(3)], shots=10).result()[0].data.c.get_counts() == {"111": 10}
+    assert answers == []
+
+
 def test_sampler_names_the_field_after_the_register():
     """measure_all() creates a register called 'meas', and a DataBin field has
     to match it or downstream code cannot find its own results."""
@@ -92,6 +149,29 @@ def test_counts_split_across_two_registers():
     res = ZKSFSampler(backend).run([qc]).result()
     assert res[0].data.a.get_counts() == {"1": 10}
     assert res[0].data.b.get_counts() == {"10": 10}
+
+
+@pytest.mark.parametrize("sizes", [(1, 1), (2, 1), (1, 2), (2, 2), (3, 2)])
+@pytest.mark.parametrize("space", [" ", ""])
+def test_a_space_between_registers_is_not_a_bit(sizes, space):
+    """Some engines write "0 01" and some "001". The space used to be cut out as
+    if it were a bit, so the first register read 00 where it had measured 01,
+    and nothing said so."""
+    from qiskit.circuit import ClassicalRegister, QuantumRegister
+    from qiskit.primitives import StatevectorSampler
+
+    qc = QuantumCircuit(QuantumRegister(sum(sizes)),
+                        *(ClassicalRegister(n, f"r{i}") for i, n in enumerate(sizes)))
+    qc.x(0)
+    qc.measure(range(sum(sizes)), range(sum(sizes)))
+    outcome = space.join("0" * n for n in reversed(sizes[1:])) + space + "0" * (sizes[0] - 1) + "1"
+    payload = {"id": "j", "status": "done", "engine": "exact.cpu",
+               "result": {"counts": {outcome: 10}, "error_info": {}}}
+    backend, _ = backend_with(payload)
+    ours = ZKSFSampler(backend).run([qc], shots=10).result()[0].data
+    local = StatevectorSampler().run([qc], shots=10).result()[0].data
+    for i in range(len(sizes)):
+        assert getattr(ours, f"r{i}").get_counts() == getattr(local, f"r{i}").get_counts()
 
 
 def test_sampler_carries_the_error_statement():
