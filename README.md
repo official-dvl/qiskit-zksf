@@ -10,8 +10,8 @@
 [![Quantum computing mobile app on Google Play](https://img.shields.io/badge/Mobile_app-Google_Play-34A853?logo=googleplay&logoColor=white)](https://play.google.com/store/apps/details?id=com.quantumcomputing.app)
 
 Qiskit provider for **ZKSF** (Zero Kelvin Simulation Foundry). Point circuits you have
-already written at classical simulators, GPU accelerators, or real quantum processors,
-and get a documented accuracy statement back with every approximate result.
+already written at classical simulators, GPU and TPU accelerators, or real quantum
+processors, and get a documented accuracy statement back with every approximate result.
 
 ```bash
 pip install qiskit-zksf
@@ -31,7 +31,7 @@ backend = ZKSFProvider(token="...").backend("zksf_auto")
 job = backend.run(qc, shots=1000)
 
 print(job.result().get_counts())
-print(job.error_info())     # how far that answer may be from the truth
+print(job.error_info(0))    # how far that answer may be from the truth
 ```
 
 The token comes from the console at [app.zksf.org](https://app.zksf.org), or from the
@@ -51,7 +51,7 @@ provider = ZKSFProvider()
 # Sampler: outcome distributions
 sampler = provider.sampler()
 result = sampler.run([qc], shots=1000).result()
-result[0].data.meas.get_counts()
+result[0].data.c.get_counts()           # c: qc's own register; measure_all() names it meas
 result[0].metadata["error_info"]        # the accuracy statement
 
 # Estimator: expectation values
@@ -72,8 +72,8 @@ expectation value directly and bounds it by the discarded coefficient mass.
 ### Parameter sweeps cost money
 
 A local primitive will evaluate a thousand parameter bindings without comment. Here every
-binding is a separate billed job, because the service has no batch endpoint yet, so a
-sweep is refused rather than silently charged:
+binding is submitted as a separate billed job, so a sweep is refused rather than silently
+charged:
 
 ```python
 sampler.run([(circuit, thousand_angles)])
@@ -98,7 +98,8 @@ bond dimension, Pauli propagation truncates operator weight, real hardware subst
 device noise for the ideal distribution.
 
 Simulators do not normally tell you how much of the answer that cost you, even though
-the error quantities exist inside the simulation. `job.error_info()` is that number.
+the error quantities exist inside the simulation. `job.error_info(0)` is that number for
+the job's first circuit.
 
 ```python
 {'protocol': 'ZCC-v0.1',
@@ -109,8 +110,9 @@ the error quantities exist inside the simulation. `job.error_info()` is that num
  'converged': True}
 ```
 
-Any finished job can be minted into a public certificate that anyone can check without
-an account, using [`zcc-verify`](https://pypi.org/project/zcc-verify/). The protocols are
+A finished job can be minted into a public certificate that anyone can check without an
+account, using [`zcc-verify`](https://pypi.org/project/zcc-verify/). Only a `zksf_noisy` run
+without mitigation cannot: its noise is the intended result. The protocols are
 specified in a citable paper: [doi.org/10.5281/zenodo.21851380](https://doi.org/10.5281/zenodo.21851380).
 
 ## Backends
@@ -118,13 +120,14 @@ specified in a citable paper: [doi.org/10.5281/zenodo.21851380](https://doi.org/
 | Backend | Engine | Qubits | Notes |
 |---|---|---|---|
 | `zksf_auto` | router picks | 128 | Default. Chooses the cheapest adequate engine |
-| `zksf_exact_cpu` | `exact.cpu` | 30 | Exact statevector |
+| `zksf_exact_cpu` | `exact.cpu` | 29 | Exact statevector |
 | `zksf_exact_gpu` | `exact.gpu` | 32 | Exact statevector on GPU, size-routed across two tiers |
+| `zksf_exact_tpu` | `exact.tpu` | 29 | Exact statevector on a Google TPU, single precision |
 | `zksf_mps` | `mps.quimb.cpu` | 128 | Tensor network, supports `certified=True` |
-| `zksf_mps_aer` | `mps.aer.cpu` | 128 | Tensor network (Aer) |
+| `zksf_mps_aer` | `mps.aer.cpu` | 63 | Tensor network (Aer) |
 | `zksf_clifford` | `clifford` | 5000 | Stabilizer, exact for Clifford circuits |
 | `zksf_pauli` | `pauli.cpu` | 1024 | Heisenberg picture, needs an observable |
-| `zksf_noisy` | `noisy.cpu` | 30 | Device noise model, supports `mitigate=True` |
+| `zksf_noisy` | `noisy.cpu` | 29 | Device noise model, supports `mitigate=True` |
 | `zksf_rigetti` | `qpu.rigetti` | 108 | Rigetti Cepheus-1-108Q superconducting, real hardware |
 | `zksf_ionq` | `qpu.ionq` | 36 | IonQ Forte Enterprise 1, real hardware |
 | `zksf_iqm_emerald` | `qpu.iqm.emerald` | 54 | IQM Emerald superconducting, real hardware |
@@ -142,6 +145,23 @@ Qubit counts mirror the limits the service enforces, so a circuit too large for 
 engine fails at transpile time instead of after a round trip. The stabilizer backend
 advertises only Clifford gates, so the transpiler will not hand it a `T` gate that Stim
 cannot represent.
+
+### Google TPU
+
+`zksf_auto` never picks the TPU, so name it:
+
+```python
+job = provider.backend("zksf_exact_tpu").run(qc, shots=1000)
+```
+
+It measures at the end of the circuit only: no reset and no measurement in the middle.
+Single precision adds a relative error of order 1e-7 per gate, far below shot noise.
+
+Every circuit creates a machine of its own and deletes it afterwards, about four minutes
+for a small one. The price is $0.25 per task for the machine's first 480 seconds, start-up
+included, then $1.85 per chip-hour by the second. `run([qc1, qc2])` is two tasks on two
+machines; `run_batch` in [`qsim-sdk`](https://pypi.org/project/qsim-sdk/) runs a list of
+circuits as one task on one machine.
 
 ## Estimate before you spend
 
@@ -165,7 +185,7 @@ discarded across every truncation, read directly off the result rather than esti
 
 ```python
 job = provider.backend("zksf_mps").run(qc, shots=1000, certified=True)
-job.error_info()["error_bound"]
+job.error_info(0)["error_bound"]
 ```
 
 ## Rejections are a feature
@@ -184,8 +204,14 @@ except JobRejected as exc:
 
 ## Notes and limits
 
-- **Several circuits become several jobs.** The service has no batch endpoint yet, so
-  `backend.run([qc1, qc2])` submits them individually and each is billed separately.
+- **Several circuits become several jobs.** `backend.run([qc1, qc2])` submits them
+  individually and each is billed separately.
+- **More than one classical register.** Counts are written as Qiskit writes them, with a
+  space between registers. In 0.3.2 and earlier, reading such a result raised an error on
+  some engines, and the Sampler could return a wrong value for a register. Repeat Sampler
+  runs whose circuit had more than one register.
+- **A refused or failed job raises**, with the service's own reason, in the primitives too.
+  In 0.3.2 and earlier the Estimator answered `nan` instead.
 - **No gradients.** This is a cloud job queue with per-job billing, so parameter-shift
   differentiation through it would be expensive and slow. Use a local simulator for
   optimization loops and this for the runs whose accuracy you need to state.
