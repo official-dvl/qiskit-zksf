@@ -6,10 +6,10 @@ code written the current way. These are that interface.
 
 One thing behaves differently here to a local primitive, and it is deliberate.
 A PUB can carry an array of parameter bindings, and a local simulator will
-happily evaluate a thousand of them. Every binding here is a separate billed
-job, because the service has no batch endpoint yet, so a careless sweep would
-quietly cost real money. Fan-out past ``max_jobs_per_run`` is refused with a
-message saying what it would have submitted, rather than run.
+happily evaluate a thousand of them. Every binding here is submitted as a
+separate billed job, so a careless sweep would quietly cost real money. Fan-out
+past ``max_jobs_per_run`` is refused with a message saying what it would have
+submitted, rather than run.
 """
 from __future__ import annotations
 
@@ -31,6 +31,8 @@ from qiskit.primitives.containers.bit_array import BitArray
 from qiskit.primitives.containers.data_bin import DataBin
 from qiskit.primitives.containers.estimator_pub import EstimatorPub
 from qiskit.primitives.containers.sampler_pub import SamplerPub
+
+from qiskit_zksf.job import JobRejected, joined
 
 # Submitting more than this many jobs from a single run() is almost always a
 # parameter sweep the caller did not realise would be billed per point.
@@ -88,13 +90,29 @@ def _bindings(pub) -> list[dict]:
     return [flat.bind(pub.circuit, (i,)) for i in range(flat.size)]
 
 
+def _answer(job, finished: list[dict]) -> dict:
+    """The service's record of one finished job.
+
+    A refused or failed job raises with the service's own reason: an empty or
+    not-a-number answer would hide it. ``finished`` are the jobs of the same run
+    that already have an answer and were billed, so the message names them."""
+    try:
+        return job._answers()[0]
+    except RuntimeError as exc:
+        if not finished:
+            raise
+        done = ", ".join(str(p.get("id")) for p in finished)
+        kind = JobRejected if isinstance(exc, JobRejected) else RuntimeError
+        raise kind(f"{exc} (already finished in this run: {done})") from exc
+
+
 def _split_by_register(circuit, counts_per_binding: list[dict], shape) -> dict[str, BitArray]:
     """Split bitstring-keyed counts into a BitArray per classical register,
     which is how a DataBin names its fields.
 
-    The service returns one string across every classical bit, most significant
-    bit leftmost, so a register occupying bits [start, start+n) is a slice
-    counted from the right.
+    ``joined`` makes the service's outcome one string across every classical bit,
+    most significant bit leftmost, so a register occupying bits [start, start+n)
+    is a slice counted from the right.
 
     ``shape`` is the PUB's shape. A PUB always yields exactly one result, and
     parameter bindings are carried inside the array rather than as extra
@@ -109,7 +127,7 @@ def _split_by_register(circuit, counts_per_binding: list[dict], shape) -> dict[s
         per_binding = []
         for counts in counts_per_binding:
             sliced: dict[str, int] = {}
-            for bits, freq in counts.items():
+            for bits, freq in joined(counts).items():
                 key = bits.zfill(total)[lo : lo + n]
                 sliced[key] = sliced.get(key, 0) + freq
             per_binding.append(sliced)
@@ -154,9 +172,8 @@ class ZKSFSampler(BaseSamplerV2):
             raise TooManyJobs(
                 f"this run would submit {planned} separate billed jobs "
                 f"({len(coerced)} pub(s) with parameter bindings), above the "
-                f"limit of {self._max_jobs}. The service has no batch endpoint "
-                f"yet, so each binding costs a job. Raise max_jobs_per_run if "
-                f"that is intended."
+                f"limit of {self._max_jobs}. Each binding is submitted as a job "
+                f"of its own. Raise max_jobs_per_run if that is intended."
             )
 
         results = []
@@ -165,7 +182,7 @@ class ZKSFSampler(BaseSamplerV2):
             for binding in _bindings(pub):
                 circuit = binding if binding else pub.circuit
                 job = self._backend.run(circuit, shots=pub.shots, **self._run_options)
-                payload = job.raw()[0]
+                payload = _answer(job, payloads)
                 payloads.append(payload)
                 counts_per_binding.append((payload.get("result") or {}).get("counts") or {})
 
@@ -218,9 +235,8 @@ class ZKSFEstimator(BaseEstimatorV2):
             raise TooManyJobs(
                 f"this run would submit {planned} separate billed jobs "
                 f"(observables times parameter bindings), above the limit of "
-                f"{self._max_jobs}. Each one costs a job because the service "
-                f"has no batch endpoint yet. Raise max_jobs_per_run if that is "
-                f"intended."
+                f"{self._max_jobs}. Each one is submitted as a job of its own. "
+                f"Raise max_jobs_per_run if that is intended."
             )
 
         results = []
@@ -249,7 +265,7 @@ class ZKSFEstimator(BaseEstimatorV2):
                         observable=_observable_to_service(obs_flat[i]),
                         **self._run_options,
                     )
-                    payload = job.raw()[0]
+                    payload = _answer(job, payloads)
                     payloads.append(payload)
                     result = payload.get("result") or {}
                     info = result.get("error_info") or {}

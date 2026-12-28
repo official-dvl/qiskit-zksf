@@ -49,9 +49,9 @@ class ZKSFJob(JobV1):
     def job_ids(self) -> list[str]:
         return list(self._job_ids)
 
-    def _poll_once(self) -> list[dict]:
-        client = self.backend()._client
-        return [client.job(jid) for jid in self._job_ids]
+    def _poll_once(self, read=None) -> list[dict]:
+        read = read or self.backend()._client.job
+        return [read(jid) for jid in self._job_ids]
 
     def status(self):
         payloads = self._poll_once()
@@ -69,8 +69,13 @@ class ZKSFJob(JobV1):
 
     def wait_for_final_state(self, timeout=None, wait=0.5, callback=None):
         deadline = None if timeout is None else time.monotonic() + timeout
+        # A dropped connection is a failed read, not a failed job: the job runs,
+        # and is billed, all the same. qsim-sdk 0.13 and later read again for about
+        # a minute, and then say which job it was.
+        client = self.backend()._client
+        read = getattr(client, "_read_while_waiting", client.job)
         while True:
-            payloads = self._poll_once()
+            payloads = self._poll_once(read)
             if all(p.get("status") in _TERMINAL for p in payloads):
                 self._payloads = payloads
                 return
@@ -80,7 +85,9 @@ class ZKSFJob(JobV1):
                 callback(self.job_id(), self.status(), self)
             time.sleep(wait)
 
-    def result(self, timeout=None, wait=0.5) -> Result:
+    def _answers(self, timeout=None, wait=0.5) -> list[dict]:
+        """The service's records, once every job has an answer. A refused or failed
+        job raises, with the service's own reason."""
         if self._payloads is None or any(
             p.get("status") not in _TERMINAL for p in self._payloads
         ):
@@ -92,7 +99,10 @@ class ZKSFJob(JobV1):
                 raise JobRejected(payload.get("reason", "no reason given"))
             if payload.get("status") == "error":
                 raise RuntimeError(payload.get("error", "job failed"))
+        return payloads
 
+    def result(self, timeout=None, wait=0.5) -> Result:
+        payloads = self._answers(timeout=timeout, wait=wait)
         experiments = [
             _experiment(payload, circuit, self._shots)
             for payload, circuit in zip(payloads, self._circuits)
@@ -130,8 +140,13 @@ class ZKSFJob(JobV1):
 
 def _experiment(payload: dict, circuit, shots: int) -> dict:
     result = payload.get("result") or {}
-    counts = result.get("counts") or {}
+    counts = joined(result.get("counts") or {})
     n_clbits = getattr(circuit, "num_clbits", 0) or _width(counts)
+    # Qiskit puts a space between registers, which it can only do if it is told
+    # what they are.
+    registers = [[creg.name, creg.size] for creg in getattr(circuit, "cregs", [])]
+    if sum(size for _, size in registers) != n_clbits:
+        registers = [["c", n_clbits]] if n_clbits else []
 
     # Qiskit formats counts back into bitstrings from hex using the header, so
     # the keys go out as hex and the creg layout comes with them. Emitting
@@ -145,7 +160,7 @@ def _experiment(payload: dict, circuit, shots: int) -> dict:
         "data": {"counts": hex_counts},
         "header": {
             "memory_slots": n_clbits,
-            "creg_sizes": [["c", n_clbits]] if n_clbits else [],
+            "creg_sizes": registers,
             "name": getattr(circuit, "name", "circuit"),
         },
         # Carried on the experiment so it survives Result.to_dict(); the
@@ -161,6 +176,15 @@ def _experiment(payload: dict, circuit, shots: int) -> dict:
         # value rather than counts, and it would otherwise be dropped.
         experiment["data"]["expectation"] = result["expectation"]
     return experiment
+
+
+def joined(counts: dict) -> dict:
+    """The service's counts with one unbroken string of bits per outcome.
+
+    Some engines write the registers with a space between them, as Qiskit does,
+    and some do not. The space is not a bit: left in, it moves every register
+    beside it."""
+    return {bits.replace(" ", ""): n for bits, n in counts.items()}
 
 
 def _width(counts: dict) -> int:

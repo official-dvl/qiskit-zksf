@@ -1,7 +1,7 @@
 """Qiskit provider for ZKSF (Zero Kelvin Simulation Foundry).
 
-Point existing Qiskit code at classical simulators, GPU accelerators or real
-quantum processors, and get a documented accuracy statement back with every
+Point existing Qiskit code at classical simulators, GPU and TPU accelerators or
+real quantum processors, and get a documented accuracy statement back with every
 approximate result.
 
     from qiskit_zksf import ZKSFProvider
@@ -17,7 +17,7 @@ from qiskit_zksf.job import JobRejected, ZKSFJob
 from qiskit_zksf.primitives import TooManyJobs, ZKSFEstimator, ZKSFSampler
 from qiskit_zksf.provider import ZKSFProvider
 
-__version__ = "0.3.2"
+__version__ = "0.4.0"
 __all__ = [
     "ZKSFProvider",
     "ZKSFBackend",

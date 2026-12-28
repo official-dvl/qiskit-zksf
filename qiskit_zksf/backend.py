@@ -48,6 +48,7 @@ class EngineSpec:
     description: str
     clifford_only: bool = False
     hardware: bool = False
+    reset: bool = True       # False: the engine measures at the end only
 
 
 # Qubit counts mirror the limits the service actually enforces, so a circuit
@@ -58,7 +59,7 @@ class EngineSpec:
 ENGINES: tuple[EngineSpec, ...] = (
     EngineSpec("zksf_auto", None, 128,
                "Router picks the cheapest adequate engine for the circuit"),
-    EngineSpec("zksf_exact_cpu", "exact.cpu", 30,
+    EngineSpec("zksf_exact_cpu", "exact.cpu", 29,
                "Exact statevector on CPU"),
     # 32, not 29. Exact statevector is VRAM-bound, and the service routes by
     # size across two GPU tiers: a 24GB endpoint up to 30 qubits and a 96GB
@@ -66,16 +67,18 @@ ENGINES: tuple[EngineSpec, ...] = (
     # 31 or 32 qubit circuit locally that production runs perfectly well.
     EngineSpec("zksf_exact_gpu", "exact.gpu", 32,
                "Exact statevector on GPU, size-routed across two tiers"),
+    EngineSpec("zksf_exact_tpu", "exact.tpu", 29,
+               "Exact statevector on a Google TPU, single precision", reset=False),
     EngineSpec("zksf_mps", "mps.quimb.cpu", 128,
                "Matrix product state (quimb), supports certified=True"),
-    EngineSpec("zksf_mps_aer", "mps.aer.cpu", 128,
+    EngineSpec("zksf_mps_aer", "mps.aer.cpu", 63,
                "Matrix product state (Aer)"),
     EngineSpec("zksf_clifford", "clifford", 5000,
                "Stabilizer (Stim), exact for Clifford circuits at any scale",
                clifford_only=True),
     EngineSpec("zksf_pauli", "pauli.cpu", 1024,
                "Pauli propagation in the Heisenberg picture, needs an observable"),
-    EngineSpec("zksf_noisy", "noisy.cpu", 30,
+    EngineSpec("zksf_noisy", "noisy.cpu", 29,
                "Device-class noise model, supports mitigate=True"),
     EngineSpec("zksf_rigetti", "qpu.rigetti", 108,
                "Rigetti Cepheus-1 superconducting hardware", hardware=True),
@@ -125,15 +128,16 @@ class ZKSFBackend(BackendV2):
             for gate in gates:
                 target.add_instruction(gate, name=gate.name)
             target.add_instruction(Measure(), name="measure")
-            target.add_instruction(Reset(), name="reset")
+            if self._spec.reset:
+                target.add_instruction(Reset(), name="reset")
             self._target = target
         return self._target
 
     @property
     def max_circuits(self) -> None:
-        # The service has no batch endpoint yet, so several circuits are
-        # submitted as several jobs. There is no limit worth declaring, but
-        # each circuit is a separate billed job: see the README.
+        # Several circuits are submitted as several jobs. There is no limit
+        # worth declaring, but each circuit is a separate billed job: see the
+        # README.
         return None
 
     @classmethod
